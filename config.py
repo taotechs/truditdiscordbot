@@ -32,6 +32,16 @@ class ConfigError(Exception):
 
 
 @dataclass(frozen=True)
+class AIProvider:
+    """One OpenAI-compatible chat endpoint. Tried in list order."""
+
+    name: str
+    api_key: str
+    base_url: str
+    model: str
+
+
+@dataclass(frozen=True)
 class Settings:
     """Runtime settings. Paths are absolute and the timezone is resolved."""
 
@@ -51,6 +61,7 @@ class Settings:
     ai_app_name: str
     ai_timeout: float
     ai_enabled: bool
+    providers: tuple[AIProvider, ...]
     database_path: str
     max_messages: int
     max_messages_per_channel: int
@@ -130,12 +141,26 @@ def load_settings() -> Settings:
     site_url = os.getenv("AI_SITE_URL", "http://localhost").strip() or "http://localhost"
     app_name = os.getenv("AI_APP_NAME", "Morning Digest Bot").strip() or "Morning Digest Bot"
     api_key = os.getenv("AI_API_KEY", "").strip()
-    ai_enabled = bool(api_key) and not _is_placeholder(api_key)
+    fallback_key = os.getenv("AI_FALLBACK_API_KEY", "").strip()
+    fallback_url = os.getenv("AI_FALLBACK_BASE_URL", "https://openrouter.ai/api/v1").strip().rstrip("/")
+    if not fallback_url:
+        fallback_url = "https://openrouter.ai/api/v1"
+    fallback_model = os.getenv("AI_FALLBACK_MODEL", "openrouter/free").strip() or "openrouter/free"
+    providers_list: list[AIProvider] = []
+    primary = _provider("primary", api_key, base_url, model, problems)
+    if primary is not None:
+        providers_list.append(primary)
+    if fallback_key and not _is_placeholder(fallback_key):
+        fallback = _provider("fallback", fallback_key, fallback_url, fallback_model, problems)
+        if fallback is not None:
+            providers_list.append(fallback)
+    providers = tuple(providers_list)
+    ai_enabled = bool(providers)
     warnings: list[str] = []
     if not ai_enabled:
         warnings.append(
-            "AI_API_KEY is missing or still a placeholder. Digests will use the "
-            "rule-based fallback until a key is set."
+            "No AI key is configured. Digests will use the rule-based fallback "
+            "until AI_API_KEY or AI_FALLBACK_API_KEY is set."
         )
 
     raw_path = os.getenv("DATABASE_PATH", "data/digest.db").strip() or "data/digest.db"
@@ -174,6 +199,7 @@ def load_settings() -> Settings:
         ai_app_name=app_name,
         ai_timeout=float(ai_timeout),
         ai_enabled=ai_enabled,
+        providers=providers,
         database_path=str(database_path),
         max_messages=max_messages,
         max_messages_per_channel=max_per_channel,
@@ -181,6 +207,35 @@ def load_settings() -> Settings:
         log_level=log_level,
         startup_warnings=tuple(warnings),
     )
+
+
+def _provider(
+    name: str,
+    api_key: str,
+    base_url: str,
+    model: str,
+    problems: list[str],
+) -> AIProvider | None:
+    if not api_key or _is_placeholder(api_key):
+        return None
+    if not base_url.startswith(("http://", "https://")):
+        problems.append(f"{name} AI base URL must start with http:// or https://")
+        return None
+    if not model:
+        problems.append(f"{name} AI model is empty")
+        return None
+    return AIProvider(name=_label(base_url, name), api_key=api_key, base_url=base_url, model=model)
+
+
+def _label(base_url: str, default: str) -> str:
+    lowered = base_url.casefold()
+    if "openrouter.ai" in lowered:
+        return "OpenRouter"
+    if "googleapis.com" in lowered:
+        return "Gemini"
+    if "groq.com" in lowered:
+        return "Groq"
+    return default
 
 
 def _is_placeholder(value: str) -> bool:

@@ -119,12 +119,11 @@ class DigestBot(commands.Bot):
 async def run(settings: Settings) -> None:
     for warning in settings.startup_warnings:
         log.warning("%s", warning)
-    log.info(
-        "AI model %s via %s (enabled=%s)",
-        settings.ai_model,
-        settings.ai_base_url,
-        settings.ai_enabled,
-    )
+    if settings.providers:
+        for provider in settings.providers:
+            log.info("AI provider %s model %s via %s", provider.name, provider.model, provider.base_url)
+    else:
+        log.info("AI is off. Digests use the rule-based fallback.")
     log.info("Database path %s", settings.database_path)
     bot = DigestBot(settings)
     async with bot:

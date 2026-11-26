@@ -265,6 +265,9 @@ def test_config() -> None:
         os.environ["TIMEZONE"] = "Africa/Lagos"
         os.environ["DIGEST_HOUR"] = "9"
         os.environ["AI_API_KEY"] = "replace-me"
+        os.environ["AI_BASE_URL"] = "https://openrouter.ai/api/v1"
+        os.environ["AI_MODEL"] = "openrouter/free"
+        os.environ["AI_FALLBACK_API_KEY"] = ""
         os.environ["DATABASE_PATH"] = str(ROOT / "data" / "ignored.db")
         settings = load_settings()
         assert settings.timezone_name == "Africa/Lagos"
@@ -272,8 +275,21 @@ def test_config() -> None:
         assert settings.ai_model == "openrouter/free"
         assert settings.ai_base_url == "https://openrouter.ai/api/v1"
         assert settings.ai_enabled is False
+        assert settings.providers == ()
         assert settings.startup_warnings
         assert Path(settings.database_path).is_absolute()
+
+        os.environ["AI_API_KEY"] = "gemini-key"
+        os.environ["AI_BASE_URL"] = "https://generativelanguage.googleapis.com/v1beta/openai"
+        os.environ["AI_MODEL"] = "gemini-3.8-flash"
+        os.environ["AI_FALLBACK_API_KEY"] = "openrouter-key"
+        os.environ["AI_FALLBACK_BASE_URL"] = "https://openrouter.ai/api/v1"
+        os.environ["AI_FALLBACK_MODEL"] = "openrouter/free"
+        settings = load_settings()
+        assert [(provider.name, provider.model) for provider in settings.providers] == [
+            ("Gemini", "gemini-3.8-flash"),
+            ("OpenRouter", "openrouter/free"),
+        ]
     finally:
         os.environ.clear()
         os.environ.update(saved)
@@ -288,6 +304,7 @@ async def test_command_registration() -> None:
             os.environ["DIGEST_CHANNEL_ID"] = "123456789012345678"
             os.environ["TIMEZONE"] = "Africa/Lagos"
             os.environ["AI_API_KEY"] = "replace-me"
+            os.environ["AI_FALLBACK_API_KEY"] = ""
             os.environ["DATABASE_PATH"] = str(Path(folder) / "digest.db")
             os.environ["LOG_LEVEL"] = "WARNING"
             settings = load_settings()

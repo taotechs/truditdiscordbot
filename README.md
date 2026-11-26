@@ -113,13 +113,16 @@ Keep a single running copy. Two processes would both try to post and would lock 
 | `AI_SITE_URL` | `http://localhost` | Sent to OpenRouter as `HTTP-Referer` |
 | `AI_APP_NAME` | `Morning Digest Bot` | Sent to OpenRouter as `X-Title` |
 | `AI_TIMEOUT_SECONDS` | `60` | Model request timeout |
+| `AI_FALLBACK_API_KEY` | empty | Second provider, used after the first one fails |
+| `AI_FALLBACK_BASE_URL` | OpenRouter | OpenAI-compatible base URL for the second provider |
+| `AI_FALLBACK_MODEL` | `openrouter/free` | Model id for the second provider |
 | `DATABASE_PATH` | `data/digest.db` | SQLite file |
 | `MAX_MESSAGES` | `500` | Newest messages kept per digest |
 | `MAX_MESSAGES_PER_CHANNEL` | `100` | Newest messages read from one channel or thread |
 | `MAX_TRANSCRIPT_CHARS` | `14000` | Transcript size sent to the model |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` |
 
-Changing `AI_BASE_URL` and `AI_MODEL` is enough to move between OpenRouter and Groq. OpenRouter-only headers are sent only when the base URL contains `openrouter.ai`.
+Changing `AI_BASE_URL` and `AI_MODEL` is enough to move between Gemini, OpenRouter, and Groq. If `AI_FALLBACK_API_KEY` is set, that provider is tried after the first one times out or returns an error. The keyword digest runs only when every configured provider fails. OpenRouter-only headers are sent only when the base URL contains `openrouter.ai`.
 
 Groq example:
 

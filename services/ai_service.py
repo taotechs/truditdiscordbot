@@ -1,4 +1,4 @@
-"""OpenRouter (or any OpenAI-compatible) digest generation, with a keyword fallback."""
+"""OpenAI-compatible digest generation, with a second provider and a keyword fallback."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from openai import (
     RateLimitError,
 )
 
-from config import Settings
+from config import AIProvider, Settings
 from services.database import Decision, Task
 from services.scanner import ScannedMessage
 
@@ -83,16 +83,17 @@ class DigestDraft:
 
 
 class AIService:
-    """Call the configured chat model. Failures become a rule-based digest."""
+    """Call each configured chat model in order. The keyword digest is last."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self._client: AsyncOpenAI | None = None
+        self._clients: dict[tuple[str, str], AsyncOpenAI] = {}
 
     async def close(self) -> None:
-        if self._client is not None:
-            await self._client.close()
-            self._client = None
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for client in clients:
+            await client.close()
 
     async def generate(
         self,
@@ -109,7 +110,8 @@ class AIService:
     ) -> DigestDraft:
         if not messages:
             return empty_draft("No team messages were posted in this window.")
-        if not self._settings.ai_enabled:
+        providers = self._settings.providers
+        if not providers:
             log.info("AI key is not configured. Using the rule-based digest.")
             return build_rule_based_digest(messages, users, reason="unconfigured")
 
@@ -125,46 +127,67 @@ class AIService:
             truncated=truncated,
             budget=self._settings.max_transcript_chars,
         )
-        try:
-            raw, model = await self._complete(conversation)
-            return digest_from_model_text(raw, model=model)
-        except ValueError:
-            log.warning("Model returned invalid JSON. Retrying once.")
-            conversation = [
-                *conversation,
-                {"role": "assistant", "content": "The previous response was not valid JSON."},
-                {"role": "user", "content": "Return only the JSON object, with no markdown."},
-            ]
+        for index, provider in enumerate(providers):
+            last = index == len(providers) - 1
             try:
-                raw, model = await self._complete(conversation)
+                raw, model = await self._complete(provider, conversation, retry_transient=last)
                 return digest_from_model_text(raw, model=model)
+            except ValueError:
+                log.warning("%s returned invalid JSON. Retrying once.", provider.name)
+                repair = [
+                    *conversation,
+                    {"role": "assistant", "content": "The previous response was not valid JSON."},
+                    {"role": "user", "content": "Return only the JSON object, with no markdown."},
+                ]
+                try:
+                    raw, model = await self._complete(provider, repair, retry_transient=False)
+                    return digest_from_model_text(raw, model=model)
+                except Exception as exc:
+                    self._note_failure(provider, exc, last)
             except Exception as exc:
-                log.warning("AI response could not be parsed (%s). Using the rule-based fallback.", type(exc).__name__)
-                log.debug("AI parse failure", exc_info=True)
-                return build_rule_based_digest(messages, users, reason="request")
-        except Exception as exc:
-            log.warning("AI request failed (%s). Using the rule-based fallback.", type(exc).__name__)
-            log.debug("AI request failure", exc_info=True)
-            return build_rule_based_digest(messages, users, reason="request")
+                self._note_failure(provider, exc, last)
+        return build_rule_based_digest(messages, users, reason="request")
 
-    async def _complete(self, conversation: list[dict[str, str]]) -> tuple[str, str]:
-        client = self._get_client()
+    def _note_failure(self, provider: AIProvider, exc: Exception, last: bool) -> None:
+        if last:
+            log.warning(
+                "%s request failed (%s). Using the rule-based fallback.",
+                provider.name,
+                type(exc).__name__,
+            )
+        else:
+            log.warning(
+                "%s request failed (%s). Trying the next AI provider.",
+                provider.name,
+                type(exc).__name__,
+            )
+        log.debug("AI request failure", exc_info=True)
+
+    async def _complete(
+        self,
+        provider: AIProvider,
+        conversation: list[dict[str, str]],
+        *,
+        retry_transient: bool,
+    ) -> tuple[str, str]:
+        client = self._get_client(provider)
+        attempts = 2 if retry_transient else 1
         response = None
-        for attempt in range(2):
+        for attempt in range(attempts):
             try:
                 response = await client.chat.completions.create(
-                    model=self._settings.ai_model,
+                    model=provider.model,
                     messages=conversation,  # type: ignore[arg-type]
                     temperature=0.2,
                     max_tokens=1400,
                 )
                 break
             except (RateLimitError, APITimeoutError, APIConnectionError):
-                if attempt == 1:
+                if attempt == attempts - 1:
                     raise
                 await asyncio.sleep(2)
             except APIStatusError as exc:
-                if attempt == 1 or exc.status_code < 500:
+                if attempt == attempts - 1 or exc.status_code < 500:
                     raise
                 await asyncio.sleep(2)
         if response is None or not response.choices:
@@ -172,25 +195,28 @@ class AIService:
         text = _message_text(response.choices[0].message)
         if not text.strip():
             raise ValueError("model returned an empty response")
-        model = response.model or self._settings.ai_model
+        model = response.model or provider.model
         return text, model
 
-    def _get_client(self) -> AsyncOpenAI:
-        if self._client is None:
+    def _get_client(self, provider: AIProvider) -> AsyncOpenAI:
+        key = (provider.base_url, provider.api_key)
+        client = self._clients.get(key)
+        if client is None:
             headers: dict[str, str] | None = None
-            if "openrouter.ai" in self._settings.ai_base_url:
+            if "openrouter.ai" in provider.base_url:
                 headers = {
                     "HTTP-Referer": self._settings.ai_site_url,
                     "X-Title": self._settings.ai_app_name,
                 }
-            self._client = AsyncOpenAI(
-                api_key=self._settings.ai_api_key,
-                base_url=self._settings.ai_base_url,
+            client = AsyncOpenAI(
+                api_key=provider.api_key,
+                base_url=provider.base_url,
                 timeout=self._settings.ai_timeout,
                 max_retries=0,
                 default_headers=headers,
             )
-        return self._client
+            self._clients[key] = client
+        return client
 
 
 def empty_draft(summary: str, *, model: str = "not needed") -> DigestDraft:
