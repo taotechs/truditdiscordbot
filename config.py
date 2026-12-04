@@ -20,6 +20,7 @@ _PLACEHOLDERS = {
     "todo",
 }
 _LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+_OPENROUTER_CONTENT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
 
 
 class ConfigError(Exception):
@@ -145,7 +146,7 @@ def load_settings() -> Settings:
     fallback_url = os.getenv("AI_FALLBACK_BASE_URL", "https://openrouter.ai/api/v1").strip().rstrip("/")
     if not fallback_url:
         fallback_url = "https://openrouter.ai/api/v1"
-    fallback_model = os.getenv("AI_FALLBACK_MODEL", "openrouter/free").strip() or "openrouter/free"
+    fallback_model = os.getenv("AI_FALLBACK_MODEL", _OPENROUTER_CONTENT_MODEL).strip() or _OPENROUTER_CONTENT_MODEL
     providers_list: list[AIProvider] = []
     primary = _provider("primary", api_key, base_url, model, problems)
     if primary is not None:
