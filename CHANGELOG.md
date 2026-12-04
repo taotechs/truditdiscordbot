@@ -8,6 +8,12 @@ This bot uses [semantic versioning](https://semver.org/):
 
 The number lives in `version.py`. Update that file and add a section here in the same change. When the change is pushed, tag that commit `vX.Y.Z`.
 
+## 1.1.1
+
+- A model outage no longer leaves the summary as one raw question.
+- Quoted tasks and questions are cleaned even when the model does not rewrite them. Greetings such as "Good morning" and "Please" are removed, and titles are cut on a word.
+- The OpenRouter backup no longer uses `openrouter/free`, which sometimes returns an empty answer. It asks Nemotron instead, and Gemini is given 25 seconds before that backup runs.
+
 ## 1.1.0
 
 - The executive summary is a short overview of the server, without message counts or a most-active list.
