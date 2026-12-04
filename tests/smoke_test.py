@@ -19,6 +19,7 @@ from config import ConfigError, load_settings  # noqa: E402
 from services.ai_service import (  # noqa: E402
     build_rule_based_digest,
     digest_from_model_text,
+    looks_like_quote,
     parse_snowflake,
 )
 from services.database import Database, Task, normalize_text, similar_text, utc_iso  # noqa: E402
@@ -114,6 +115,7 @@ def test_parser_and_fallback() -> None:
      "channel_summaries":[{"channel":"general","summary":"Release timing was discussed.",}],
      "decisions":[{"summary":"Ship on Friday","context":"general"}],
      "action_items":[{"title":"Write the notes","details":"Include migrations","assignee_id":"100000000000000002","assignee_name":"Ada"},],
+     "task_rewrites":[{"id":11,"title":"Share the CV question with Olajumoke"},{"id":12,"title":"Hi I just updated the webinar notion page and split the hosting duties between us both. Please check it out"}],
      "completed_task_ids":[4],
      "open_questions":[{"prompt":"When is the launch?"}],
      "answered_question_ids":[2]}
@@ -121,6 +123,7 @@ def test_parser_and_fallback() -> None:
     draft = digest_from_model_text(raw, model="openrouter/free")
     assert draft.action_items[0].assignee_id == 100000000000000002
     assert draft.action_items[0].details == ""
+    assert draft.task_rewrites == [(11, "Share the CV question with Olajumoke")]
     assert draft.decisions[0].summary == "Ship on Friday"
     assert draft.completed_task_ids == [4]
     assert draft.open_questions[0].prompt == "When is the launch?"
@@ -203,7 +206,6 @@ def test_parser_and_fallback() -> None:
             lookback_label="Last 24 hours",
             window_label="Tue 25 Nov 08:00 – Wed 26 Nov 08:00",
             executive_summary=fallback.executive_summary,
-            decisions=["Ship on Friday"],
             task_groups=[],
             hidden_task_count=0,
             hidden_mentions=[],
@@ -214,8 +216,10 @@ def test_parser_and_fallback() -> None:
         )
     )
     assert "Channel notes" not in rendered
-    assert "Key decisions" in rendered
+    assert "Key decisions" not in rendered
     assert "Open questions" in rendered
+    assert looks_like_quote("Hi I just updated the webinar page and split the hosting duties")
+    assert not looks_like_quote("Update the Luma profile for the webinar")
     assert "messages" not in rendered.split("## Executive summary")[0]
 
 
@@ -322,6 +326,24 @@ async def test_database() -> None:
         answered = await database.answer_question(guild_id, question.id)
         assert answered is not None and answered.status == "answered"
         assert await database.list_questions(guild_id, status="open") == []
+        renamed_source, created = await database.create_task(
+            guild_id=guild_id,
+            title="Hi I just updated the webinar notion page and split the hosting duties",
+            details="In #webinars: Hi please check it out",
+            assignee_id=None,
+            assignee_name=None,
+            source="digest",
+            created_by_id=None,
+        )
+        assert created
+        renamed = await database.rename_task(
+            guild_id,
+            renamed_source.id,
+            "Review the split webinar hosting duties",
+        )
+        assert renamed is not None
+        assert renamed.title == "Review the split webinar hosting duties"
+        assert renamed.details is None
         await database.close()
 
 

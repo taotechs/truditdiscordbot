@@ -2,12 +2,13 @@
 
 A Discord bot that reads the last 24 hours of server chat, writes a morning digest, and keeps a SQLite task list so unfinished work shows up again the next day.
 
-The digest has four parts:
+The digest has three parts:
 
 - an executive summary of what the server was dealing with
-- key decisions made in that window
 - action items grouped by the person responsible, with Discord mentions
 - open questions that nobody has answered yet
+
+Decisions are still saved and shown to the model on the next run, so it does not repeat them. They are not printed in the digest. `/decision` still records one.
 
 If the language model is down or no API key is set, the bot still posts a digest from message counts and explicit requests such as “please” plus a mention, or “todo”. Pending tasks are never dropped because the model failed.
 

@@ -31,6 +31,7 @@ Return one JSON object and nothing else. Use this schema:
   "executive_summary": "2-4 sentences describing what the whole server was dealing with",
   "decisions": [{"summary": "what was decided", "context": "why, or an empty string"}],
   "action_items": [{"title": "one short imperative", "assignee_id": "digits or null", "assignee_name": "name or null"}],
+  "task_rewrites": [{"id": 1, "title": "the same task, rewritten as one instruction"}],
   "completed_task_ids": [1],
   "open_questions": [{"prompt": "the unanswered question, ending with a question mark"}],
   "answered_question_ids": [1]
@@ -40,7 +41,9 @@ Rules:
 - The executive summary is one overview of the server. Do not mention message counts, who was most active, or what each channel said.
 - Use only facts from the transcript, the people directory, the pending-task list, or the open-question list.
 - Do not invent decisions, tasks, questions, quotes, or user ids.
-- action_items are NEW requests. Each title is one standalone line, not a quote and not a copy of the message. Do not repeat a task that is already pending, and do not repeat the same request in different words.
+- action_items are requests from this window that are not already pending. Include every ask to do, check, share, send, update, review, or reply, even when it is casual. One request is one task. Do not drop one because the wording was soft, and do not invent a request that nobody made.
+- Each title is one instruction a person can act on. Name the outcome, not the chat. Do not quote the message, do not start with Hi, Hey, Hello, or Please, and do not include the channel name.
+- task_rewrites fixes pending titles marked "rewrite this quoted title". Keep the same work and the same id. Skip a title that is already a clean instruction.
 - Leave details out of action items. The title is the whole task.
 - assignee_id must be a numeric id that appears in the prompt, or null when nobody was clearly assigned.
 - decisions are commitments the team made (decided, agreed, approved, chose), not ideas or questions.
@@ -52,7 +55,7 @@ Rules:
 """
 
 _ACTION_HINT = re.compile(
-    r"\b(todo|action item|please|can you|could you|need to|needs to|follow up)\b",
+    r"\b(todo|action item|please|can you|could you|need to|needs to|follow up|don't forget|do not forget|make sure|check it out|share with|respond to|reply to)\b",
     re.IGNORECASE,
 )
 _DONE_HINT = re.compile(
@@ -102,6 +105,7 @@ class DigestDraft:
     executive_summary: str
     decisions: list[DecisionDraft]
     action_items: list[ActionDraft]
+    task_rewrites: list[tuple[int, str]]
     open_questions: list[QuestionDraft]
     completed_task_ids: list[int]
     answered_question_ids: list[int]
@@ -266,6 +270,7 @@ def empty_draft(summary: str, *, model: str = "not needed") -> DigestDraft:
         executive_summary=summary,
         decisions=[],
         action_items=[],
+        task_rewrites=[],
         open_questions=[],
         completed_task_ids=[],
         answered_question_ids=[],
@@ -295,8 +300,18 @@ def digest_from_model_text(raw: str, *, model: str) -> DigestDraft:
         if draft is None or _already_similar(draft.title, [item.title for item in actions]):
             continue
         actions.append(draft)
-        if len(actions) >= 12:
+        if len(actions) >= 20:
             break
+
+    rewrites: list[tuple[int, str]] = []
+    for item in _as_list(payload.get("task_rewrites"))[:20]:
+        if not isinstance(item, dict):
+            continue
+        task_id = _positive_int(item.get("id"))
+        title = _collapse(str(item.get("title") or ""), 140)
+        if task_id is None or looks_like_quote(title) or any(existing_id == task_id for existing_id, _title in rewrites):
+            continue
+        rewrites.append((task_id, title))
 
     questions: list[QuestionDraft] = []
     for item in _as_list(payload.get("open_questions")):
@@ -311,6 +326,7 @@ def digest_from_model_text(raw: str, *, model: str) -> DigestDraft:
         executive_summary=summary,
         decisions=decisions,
         action_items=actions,
+        task_rewrites=rewrites,
         open_questions=questions,
         completed_task_ids=_id_list(payload.get("completed_task_ids")),
         answered_question_ids=_id_list(payload.get("answered_question_ids")),
@@ -383,6 +399,7 @@ def build_rule_based_digest(
         executive_summary=summary,
         decisions=decisions,
         action_items=actions,
+        task_rewrites=[],
         open_questions=new_questions,
         completed_task_ids=infer_completed_task_ids(ordered, tasks),
         answered_question_ids=infer_answered_question_ids(ordered, questions),
@@ -548,7 +565,8 @@ def _format_pending(tasks: list[Task]) -> str:
             who = task.assignee_name
         else:
             who = "unassigned"
-        lines.append(f"- #{task.id} [{who}] {task.title}")
+        note = " ← rewrite this quoted title" if looks_like_quote(task.title) else ""
+        lines.append(f"- #{task.id} [{who}] {task.title}{note}")
     extra = len(tasks) - len(lines)
     if extra > 0:
         lines.append(f"- {extra} more pending tasks not shown")
@@ -760,10 +778,25 @@ def _parse_stamp(value: str) -> datetime:
     return parsed
 
 
+def looks_like_quote(title: str) -> bool:
+    """True when a stored title is still a pasted message rather than an instruction."""
+
+    text = " ".join(title.split()).strip()
+    if len(text) < 3:
+        return True
+    if re.match(r"(?i)^(hi|hey|hello|please|in #)\b", text):
+        return True
+    if len(text) > 110 or text.count(" ") > 22:
+        return True
+    return False
+
+
 def _task_title(content: str) -> str:
     text = re.sub(r"<@!?\d+>", "", content)
     text = re.sub(r"(?i)\b(todo|action item)\b\s*[:\-]?\s*", "", text)
-    collapsed = _collapse(text, 120)
+    text = re.sub(r"(?i)^(hi|hey|hello)\b[,!]?\s*", "", text.strip())
+    text = re.sub(r"(?i)^please\s+", "", text)
+    collapsed = _collapse(text, 110)
     return collapsed or "Follow up on a request"
 
 

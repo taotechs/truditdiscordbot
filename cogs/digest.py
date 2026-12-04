@@ -17,6 +17,7 @@ from services.ai_service import (
     empty_draft,
     infer_answered_question_ids,
     infer_completed_task_ids,
+    looks_like_quote,
 )
 from services.database import utc_iso
 from services.database import Task, normalize_text, similar_text
@@ -269,6 +270,11 @@ class DigestCog(commands.Cog):
         for question_id in answered_ids:
             await self.bot.db.answer_question(guild.id, question_id)
 
+        for task_id, title in draft.task_rewrites:
+            if task_id not in pending_by_id or looks_like_quote(title):
+                continue
+            await self.bot.db.rename_task(guild.id, task_id, title)
+
         new_ids: set[int] = set()
         created_now = []
         for item in draft.action_items:
@@ -327,17 +333,6 @@ class DigestCog(commands.Cog):
             if task.assignee_id and task.assignee_id not in shown_assignees and task.assignee_id not in hidden_mentions:
                 hidden_mentions.append(task.assignee_id)
 
-        in_window = await self.bot.db.list_decisions_since(
-            guild.id,
-            utc_iso(window_start),
-            limit=8,
-            newest_first=False,
-        )
-        decision_lines = [
-            f"**#{decision.id}** {decision.summary}"
-            + (f" — {decision.context}" if decision.context else "")
-            for decision in in_window
-        ]
         completed = completed_lines(
             await self.bot.db.list_completed_since(guild.id, utc_iso(window_start), limit=5),
             settings.timezone,
@@ -377,7 +372,6 @@ class DigestCog(commands.Cog):
             lookback_label=f"Last {hours} hours",
             window_label=format_window(window_start, window_end, settings.timezone),
             executive_summary=draft.executive_summary,
-            decisions=decision_lines,
             task_groups=task_groups(chosen, new_ids, settings.timezone),
             hidden_task_count=max(0, total_pending - len(chosen)),
             hidden_mentions=hidden_mentions,

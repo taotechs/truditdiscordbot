@@ -278,6 +278,34 @@ class Database:
             await self._connection.commit()
             return await self._get_task_unlocked(guild_id, task_id)
 
+    async def rename_task(self, guild_id: int, task_id: int, title: str) -> Task | None:
+        """Replace a pending title. Leaves the row unchanged when the new title is already open."""
+
+        cleaned = _clean(title, 160)
+        if cleaned is None or len(cleaned) < 3:
+            return None
+        async with self._held_lock():
+            current = await self._get_task_unlocked(guild_id, task_id)
+            if current is None or current.status != "pending":
+                return current
+            title_norm = normalize_text(cleaned)
+            exact = await self._find_pending_unlocked(guild_id, title_norm)
+            if exact is not None and exact.id != task_id:
+                return current
+            similar = await self._find_similar_pending_unlocked(guild_id, cleaned)
+            if similar is not None and similar.id != task_id:
+                return current
+            await self._connection.execute(
+                """
+                UPDATE tasks
+                SET title = ?, title_norm = ?, details = NULL
+                WHERE id = ? AND guild_id = ? AND status = 'pending'
+                """,
+                (cleaned, title_norm, task_id, guild_id),
+            )
+            await self._connection.commit()
+            return await self._get_task_unlocked(guild_id, task_id)
+
     async def list_tasks(
         self,
         guild_id: int,

@@ -36,7 +36,6 @@ class DigestView:
     lookback_label: str
     window_label: str
     executive_summary: str
-    decisions: list[str]
     task_groups: list[tuple[str, list[str]]]
     hidden_task_count: int
     hidden_mentions: list[int]
@@ -162,12 +161,6 @@ def render_digest(view: DigestView) -> str:
             )
         ),
         "## Executive summary\n" + view.executive_summary.strip(),
-        "## Key decisions\n"
-        + (
-            "\n".join(f"- {line}" for line in view.decisions)
-            if view.decisions
-            else "No decisions were recorded in this window."
-        ),
         _render_actions(view),
         _render_questions(view),
     ]
