@@ -21,6 +21,8 @@ from services.ai_service import (  # noqa: E402
     digest_from_model_text,
     looks_like_quote,
     parse_snowflake,
+    polish_question,
+    polish_task_title,
 )
 from services.database import Database, Task, normalize_text, similar_text, utc_iso  # noqa: E402
 from services.scanner import ScannedMessage  # noqa: E402
@@ -220,6 +222,16 @@ def test_parser_and_fallback() -> None:
     assert "Open questions" in rendered
     assert looks_like_quote("Hi I just updated the webinar page and split the hosting duties")
     assert not looks_like_quote("Update the Luma profile for the webinar")
+    assert polish_question("Good morning is the job verification fully automated?") == (
+        "Is the job verification fully automated?"
+    )
+    assert polish_task_title(
+        "Please share with Olajumoke - *Kemi* : I want to learn how to differentiate between a winning CV and a normal one"
+    ).startswith("Share with Olajumoke:")
+    assert polish_task_title(
+        "Hi I just updated the webinar notion page and split the hosting duties between us both. Please check it out"
+    ).startswith("Check ")
+    assert "Good morning" not in polish_question("Good morning is the job verification fully automated?")
     assert "messages" not in rendered.split("## Executive summary")[0]
 
 
