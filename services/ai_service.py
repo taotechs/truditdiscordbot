@@ -24,6 +24,9 @@ from services.scanner import ScannedMessage
 
 log = logging.getLogger(__name__)
 
+# openrouter/free sometimes routes to a model that leaves `content` empty.
+_OPENROUTER_FREE_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
+
 _SYSTEM_PROMPT = """You are the operations analyst for a Discord team. You write a morning digest from a chat transcript.
 
 Return one JSON object and nothing else. Use this schema:
@@ -38,7 +41,7 @@ Return one JSON object and nothing else. Use this schema:
 }
 
 Rules:
-- The executive summary is one overview of the server. Do not mention message counts, who was most active, or what each channel said.
+- The executive summary is one overview of the server. Do not mention message counts, who was most active, or what each channel said. Do not make the summary a single question.
 - Use only facts from the transcript, the people directory, the pending-task list, or the open-question list.
 - Do not invent decisions, tasks, questions, quotes, or user ids.
 - action_items are requests from this window that are not already pending. Include every ask to do, check, share, send, update, review, or reply, even when it is casual. One request is one task. Do not drop one because the wording was soft, and do not invent a request that nobody made.
@@ -222,10 +225,11 @@ class AIService:
         for attempt in range(attempts):
             try:
                 response = await client.chat.completions.create(
-                    model=provider.model,
+                    model=_requested_model(provider),
                     messages=conversation,  # type: ignore[arg-type]
                     temperature=0.2,
                     max_tokens=1400,
+                    timeout=self._settings.ai_timeout if retry_transient else min(25.0, self._settings.ai_timeout),
                 )
                 break
             except (RateLimitError, APITimeoutError, APIConnectionError):
@@ -376,7 +380,12 @@ def build_rule_based_digest(
         assignee_id = message.mention_ids[0] if message.mention_ids else None
         assignee_name = users.get(assignee_id) if assignee_id is not None else None
         actions.append(
-            ActionDraft(title=title, details="", assignee_id=assignee_id, assignee_name=assignee_name)
+            ActionDraft(
+                title=polish_task_title(title),
+                details="",
+                assignee_id=assignee_id,
+                assignee_name=assignee_name,
+            )
         )
         if len(actions) >= 5:
             break
@@ -390,11 +399,12 @@ def build_rule_based_digest(
             continue
         if _answered_by_later_message(prompt, message.created_at, ordered):
             continue
-        new_questions.append(QuestionDraft(prompt=prompt))
+        cleaned_prompt = polish_question(prompt)
+        new_questions.append(QuestionDraft(prompt=cleaned_prompt))
         if len(new_questions) >= 5:
             break
 
-    summary = _overview(decisions, actions, new_questions, questions)
+    summary = _overview(decisions, actions, new_questions, questions, tasks)
     return DigestDraft(
         executive_summary=summary,
         decisions=decisions,
@@ -714,17 +724,20 @@ def _overview(
     actions: list[ActionDraft],
     new_questions: list[QuestionDraft],
     open_questions: list[Question],
+    pending_tasks: list[Task],
 ) -> str:
     parts: list[str] = []
     if decisions:
         parts.append(decisions[0].summary.rstrip("."))
-    if actions:
-        titles = "; ".join(action.title.rstrip(".") for action in actions[:3])
-        parts.append(f"Open work includes {titles}")
-    still_open = [question.prompt for question in new_questions]
-    still_open.extend(question.prompt for question in open_questions[:2])
-    if still_open:
-        parts.append(f"Still unanswered: {still_open[0].rstrip('.')}")
+    titles = [action.title.rstrip(".") for action in actions[:3]]
+    if not titles:
+        titles = [polish_task_title(task.title).rstrip(".") for task in pending_tasks[:3]]
+    if titles:
+        parts.append("Open work includes " + "; ".join(titles))
+    prompts = [polish_question(item.prompt) for item in new_questions]
+    prompts.extend(polish_question(item.prompt) for item in open_questions[:1])
+    if prompts:
+        parts.append(f"Still open: {prompts[0].rstrip('.?')}")
     if not parts:
         return "Nothing in this window needs a decision, a task, or a follow-up."
     return ". ".join(parts) + "."
@@ -778,17 +791,89 @@ def _parse_stamp(value: str) -> datetime:
     return parsed
 
 
+_GREETING = re.compile(
+    r"(?i)^(good\s+(morning|evening|afternoon|day)|hi|hey|hello|thanks|thank you)\b[,!.\s]*"
+)
+_VAGUE_ASK = re.compile(
+    r"(?i)^(check it out|check this( out)?|confirm|do it( in this thread)?|see this|look at this|review this)\b"
+)
+
+
 def looks_like_quote(title: str) -> bool:
     """True when a stored title is still a pasted message rather than an instruction."""
 
     text = " ".join(title.split()).strip()
     if len(text) < 3:
         return True
-    if re.match(r"(?i)^(hi|hey|hello|please|in #)\b", text):
+    if re.match(
+        r"(?i)^(hi|hey|hello|please|in #|good\s+(morning|evening|afternoon)|thanks|thank you|i have|i just|in order)\b",
+        text,
+    ):
         return True
-    if len(text) > 110 or text.count(" ") > 22:
+    if len(text) > 110 or text.count(" ") > 18:
         return True
     return False
+
+
+def polish_task_title(title: str) -> str:
+    """Turn a pasted chat line into one instruction. Leave a clean title unchanged."""
+
+    original = " ".join(title.split()).strip()
+    text = re.sub(r"[*_`]", "", original)
+    text = " ".join(text.split()).strip()
+    text = _GREETING.sub("", text).strip()
+    sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", text) if part.strip()]
+    if len(sentences) >= 2 and re.search(r"(?i)\bplease\b", sentences[-1]):
+        ask = re.sub(r"(?i)^please\s+", "", sentences[-1]).strip(" .")
+        prior = re.sub(
+            r"(?i)^(i just|i have already|i already|i am)\s+",
+            "",
+            re.sub(r"(?i)^please\s+", "", sentences[-2]),
+        ).strip(" .")
+        if ask and (_VAGUE_ASK.match(ask) or len(ask.split()) <= 4) and prior:
+            verb = ask.split()[0].capitalize()
+            if re.match(r"(?i)^turned on\b", prior):
+                prior = re.sub(r"(?i)^turned on\s+", "", prior) + " is on"
+            else:
+                prior = re.sub(r"(?i)^updated\s+", "", prior)
+            text = f"{verb} {prior[:1].lower() + prior[1:]}"
+        elif ask:
+            text = ask
+    else:
+        text = re.sub(r"(?i)^please\s+", "", text).strip()
+    shared = re.match(r"(?i)^share with\s+([^:]{2,40}):\s*(.+)$", text)
+    if shared:
+        who = re.sub(r"\s+-\s+.*$", "", shared.group(1)).strip()
+        body = re.sub(r"(?i)^(i want to|i'd like to|i would like to)\s+", "", shared.group(2).strip())
+        text = f"Share with {who}: {body}"
+    text = _trim_words(text, 18)
+    if text:
+        text = text[0].upper() + text[1:]
+    text = text.strip(" -:")
+    if len(text) < 8:
+        return original
+    return text
+
+
+def polish_question(prompt: str) -> str:
+    """Drop a greeting so a stored question reads as a question."""
+
+    text = re.sub(r"[*_`]", "", prompt)
+    text = " ".join(text.split()).strip()
+    text = _GREETING.sub("", text).strip()
+    if not text:
+        return prompt.strip()
+    text = text[0].upper() + text[1:]
+    if not text.endswith("?"):
+        text = text.rstrip(".") + "?"
+    return text
+
+
+def _trim_words(text: str, limit: int) -> str:
+    words = text.split()
+    if len(words) <= limit:
+        return text
+    return " ".join(words[:limit]).rstrip(".,;:")
 
 
 def _task_title(content: str) -> str:
@@ -812,6 +897,12 @@ def _as_list(value: object) -> list[object]:
     return []
 
 
+def _requested_model(provider: AIProvider) -> str:
+    if provider.model.strip() == "openrouter/free":
+        return _OPENROUTER_FREE_MODEL
+    return provider.model
+
+
 def _message_text(message: object) -> str:
     content = getattr(message, "content", None)
     if isinstance(content, str) and content.strip():
@@ -828,10 +919,16 @@ def _message_text(message: object) -> str:
         joined = "\n".join(part for part in parts if part.strip())
         if joined.strip():
             return joined
+    for value in (
+        getattr(message, "reasoning", None),
+        getattr(message, "reasoning_content", None),
+    ):
+        if isinstance(value, str) and "{" in value:
+            return value
     extra = getattr(message, "model_extra", None)
     if isinstance(extra, dict):
         for key in ("reasoning", "reasoning_content"):
             value = extra.get(key)
-            if isinstance(value, str) and value.strip():
+            if isinstance(value, str) and "{" in value:
                 return value
     return ""
