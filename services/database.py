@@ -490,6 +490,25 @@ class Database:
             await self._connection.commit()
             return await self._get_question_unlocked(guild_id, question_id)
 
+    async def rename_question(self, guild_id: int, question_id: int, prompt: str) -> Question | None:
+        cleaned = _clean(prompt, 240)
+        if cleaned is None or len(cleaned) < 8 or "?" not in cleaned:
+            return None
+        async with self._held_lock():
+            current = await self._get_question_unlocked(guild_id, question_id)
+            if current is None or current.status != "open":
+                return current
+            await self._connection.execute(
+                """
+                UPDATE questions
+                SET prompt = ?, prompt_norm = ?
+                WHERE id = ? AND guild_id = ? AND status = 'open'
+                """,
+                (cleaned, normalize_text(cleaned), question_id, guild_id),
+            )
+            await self._connection.commit()
+            return await self._get_question_unlocked(guild_id, question_id)
+
     async def list_questions(
         self,
         guild_id: int,
