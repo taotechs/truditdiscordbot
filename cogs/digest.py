@@ -18,6 +18,8 @@ from services.ai_service import (
     infer_answered_question_ids,
     infer_completed_task_ids,
     looks_like_quote,
+    polish_question,
+    polish_task_title,
 )
 from services.database import utc_iso
 from services.database import Task, normalize_text, similar_text
@@ -274,6 +276,21 @@ class DigestCog(commands.Cog):
             if task_id not in pending_by_id or looks_like_quote(title):
                 continue
             await self.bot.db.rename_task(guild.id, task_id, title)
+            pending_by_id[task_id] = await self.bot.db.get_task(guild.id, task_id) or pending_by_id[task_id]
+        for task in list(pending_by_id.values()):
+            if task is None or not looks_like_quote(task.title):
+                continue
+            polished = polish_task_title(task.title)
+            if normalize_text(polished) == normalize_text(task.title):
+                continue
+            renamed = await self.bot.db.rename_task(guild.id, task.id, polished)
+            if renamed is not None:
+                pending_by_id[task.id] = renamed
+        for question in open_questions:
+            polished = polish_question(question.prompt)
+            if normalize_text(polished) == normalize_text(question.prompt):
+                continue
+            await self.bot.db.rename_question(guild.id, question.id, polished)
 
         new_ids: set[int] = set()
         created_now = []
@@ -286,7 +303,7 @@ class DigestCog(commands.Cog):
             try:
                 task, created = await self.bot.db.create_task(
                     guild_id=guild.id,
-                    title=item.title,
+                    title=polish_task_title(item.title),
                     details=None,
                     assignee_id=assignee_id,
                     assignee_name=assignee_name,
@@ -316,7 +333,7 @@ class DigestCog(commands.Cog):
 
         for item in draft.open_questions:
             try:
-                await self.bot.db.create_question(guild_id=guild.id, prompt=item.prompt)
+                await self.bot.db.create_question(guild_id=guild.id, prompt=polish_question(item.prompt))
             except ValueError:
                 continue
 
