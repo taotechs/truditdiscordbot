@@ -35,16 +35,13 @@ class DigestView:
     timezone_name: str
     lookback_label: str
     window_label: str
-    message_count: int
-    channel_count: int
-    thread_count: int
-    model_label: str
     executive_summary: str
-    channel_summaries: list[tuple[str, str]]
     decisions: list[str]
     task_groups: list[tuple[str, list[str]]]
     hidden_task_count: int
     hidden_mentions: list[int]
+    questions: list[str]
+    resolved_questions: list[str]
     completed: list[str]
     notes: list[str]
 
@@ -156,16 +153,12 @@ def completed_lines(tasks: Sequence[TrackedTask], tz: ZoneInfo) -> list[str]:
 
 
 def render_digest(view: DigestView) -> str:
-    counts = [f"{view.message_count} messages", f"{view.channel_count} channels"]
-    if view.thread_count:
-        counts.append(f"{view.thread_count} threads")
     sections = [
         "\n".join(
             (
                 "# Morning Digest",
                 f"**{view.heading_date} · {view.timezone_name}**",
                 f"{view.lookback_label} · {view.window_label}",
-                " · ".join(counts) + f" · `{view.model_label}`",
             )
         ),
         "## Executive summary\n" + view.executive_summary.strip(),
@@ -176,17 +169,16 @@ def render_digest(view: DigestView) -> str:
             else "No decisions were recorded in this window."
         ),
         _render_actions(view),
+        _render_questions(view),
     ]
-    if view.channel_summaries:
-        bullets = "\n".join(
-            f"- **#{_channel_label(name)}** — {summary}" for name, summary in view.channel_summaries
-        )
-        sections.append("## Channel notes\n" + bullets)
     if view.completed:
         sections.append("## Completed in this window\n" + "\n".join(f"- {line}" for line in view.completed))
     if view.notes:
         sections.append("\n".join(f"- {note}" for note in view.notes))
-    sections.append("Mark work finished with /done. Pending tasks stay on this list until they are completed.")
+    sections.append(
+        "Pending tasks and open questions stay listed until a later message shows they are finished. "
+        "/done still closes a task immediately."
+    )
     return "\n\n".join(sections).strip()
 
 
@@ -280,20 +272,21 @@ def _render_actions(view: DigestView) -> str:
     return "\n\n".join(parts)
 
 
+def _render_questions(view: DigestView) -> str:
+    if view.questions:
+        body = "\n".join(f"- {line}" for line in view.questions)
+    else:
+        body = "No open questions."
+    parts = ["## Open questions", body]
+    if view.resolved_questions:
+        parts.append("Resolved\n" + "\n".join(f"- {line}" for line in view.resolved_questions))
+    return "\n\n".join(parts)
+
+
 def _task_line(task: TrackedTask, new_ids: set[int], tz: ZoneInfo, today: date) -> str:
     marker = "NEW" if task.id in new_ids else "PENDING"
-    details = ""
-    if task.details:
-        snippet = " ".join(task.details.split())
-        if len(snippet) > 180:
-            snippet = snippet[:177] + "..."
-        details = f" — {snippet}"
     since = format_open_since(task.created_at, tz, today)
-    return f"`{marker}` **#{task.id}** {task.title}{details} (since {since})"
-
-
-def _channel_label(name: str) -> str:
-    return name.strip().lstrip("#").strip() or "channel"
+    return f"`{marker}` **#{task.id}** {task.title} (since {since})"
 
 
 def _stamp(moment: datetime, tz: ZoneInfo) -> str:

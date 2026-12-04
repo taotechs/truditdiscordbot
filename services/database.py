@@ -70,6 +70,19 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_tasks_title ON tasks (guild_id, status, title_norm)",
     "CREATE INDEX IF NOT EXISTS idx_decisions_guild_created ON decisions (guild_id, created_at)",
     """
+    CREATE TABLE IF NOT EXISTS questions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id INTEGER NOT NULL,
+        prompt TEXT NOT NULL,
+        prompt_norm TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'answered')),
+        source TEXT NOT NULL CHECK (source IN ('digest')),
+        created_at TEXT NOT NULL,
+        answered_at TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_questions_guild_status ON questions (guild_id, status)",
+    """
     CREATE UNIQUE INDEX IF NOT EXISTS idx_digest_scheduled_once
     ON digest_logs (guild_id, local_date)
     WHERE trigger = 'scheduled'
@@ -90,6 +103,17 @@ class Task:
     created_at: str
     completed_at: str | None
     created_by_id: int | None
+
+
+@dataclass(frozen=True)
+class Question:
+    id: int
+    guild_id: int
+    prompt: str
+    status: str
+    source: str
+    created_at: str
+    answered_at: str | None
 
 
 @dataclass(frozen=True)
@@ -199,7 +223,10 @@ class Database:
         if assignee_id is not None and assignee_id <= 0:
             assignee_id = None
         async with self._held_lock():
-            existing = await self._find_pending_unlocked(guild_id, normalize_text(cleaned_title))
+            title_norm = normalize_text(cleaned_title)
+            existing = await self._find_pending_unlocked(guild_id, title_norm)
+            if existing is None:
+                existing = await self._find_similar_pending_unlocked(guild_id, cleaned_title)
             if existing is not None:
                 return existing, False
             created_at = utc_iso()
@@ -393,6 +420,85 @@ class Database:
                 newest_first=newest_first,
             )
 
+    async def create_question(self, *, guild_id: int, prompt: str) -> tuple[Question, bool]:
+        """Insert an open question unless a very similar one is already open."""
+
+        cleaned = _clean(prompt, 240)
+        if cleaned is None or len(cleaned) < 8 or "?" not in cleaned:
+            raise ValueError("question is too short")
+        async with self._held_lock():
+            existing = await self._find_open_question_unlocked(guild_id, normalize_text(cleaned))
+            if existing is None:
+                existing = await self._find_similar_question_unlocked(guild_id, cleaned)
+            if existing is not None:
+                return existing, False
+            async with self._connection.execute(
+                """
+                INSERT INTO questions (guild_id, prompt, prompt_norm, status, source, created_at)
+                VALUES (?, ?, ?, 'open', 'digest', ?)
+                """,
+                (guild_id, cleaned, normalize_text(cleaned), utc_iso()),
+            ) as cursor:
+                question_id = int(cursor.lastrowid or 0)
+            await self._connection.commit()
+            created = await self._get_question_unlocked(guild_id, question_id)
+            if created is None:
+                raise RuntimeError("question insert did not return a row")
+            return created, True
+
+    async def answer_question(self, guild_id: int, question_id: int) -> Question | None:
+        async with self._held_lock():
+            current = await self._get_question_unlocked(guild_id, question_id)
+            if current is None or current.status == "answered":
+                return current
+            await self._connection.execute(
+                """
+                UPDATE questions
+                SET status = 'answered', answered_at = ?
+                WHERE id = ? AND guild_id = ? AND status = 'open'
+                """,
+                (utc_iso(), question_id, guild_id),
+            )
+            await self._connection.commit()
+            return await self._get_question_unlocked(guild_id, question_id)
+
+    async def list_questions(
+        self,
+        guild_id: int,
+        *,
+        status: str = "open",
+        limit: int = 50,
+    ) -> list[Question]:
+        if status not in {"open", "answered"}:
+            raise ValueError("invalid question status")
+        order_by = "created_at ASC, id ASC" if status == "open" else "answered_at DESC, id DESC"
+        async with self._held_lock():
+            async with self._connection.execute(
+                f"""
+                SELECT * FROM questions
+                WHERE guild_id = ? AND status = ?
+                ORDER BY {order_by}
+                LIMIT ?
+                """,
+                (guild_id, status, max(1, limit)),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return [_question_from_row(row) for row in rows]
+
+    async def list_answered_since(self, guild_id: int, since_iso: str, *, limit: int = 8) -> list[Question]:
+        async with self._held_lock():
+            async with self._connection.execute(
+                """
+                SELECT * FROM questions
+                WHERE guild_id = ? AND status = 'answered' AND answered_at >= ?
+                ORDER BY answered_at DESC
+                LIMIT ?
+                """,
+                (guild_id, since_iso, max(1, limit)),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        return [_question_from_row(row) for row in rows]
+
     async def has_scheduled_digest(self, guild_id: int, local_date: str) -> bool:
         async with self._held_lock():
             async with self._connection.execute(
@@ -480,6 +586,61 @@ class Database:
             row = await cursor.fetchone()
         return _task_from_row(row) if row is not None else None
 
+    async def _find_similar_pending_unlocked(self, guild_id: int, title: str) -> Task | None:
+        async with self._connection.execute(
+            """
+            SELECT * FROM tasks
+            WHERE guild_id = ? AND status = 'pending'
+            ORDER BY id DESC
+            LIMIT 200
+            """,
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        for row in rows:
+            task = _task_from_row(row)
+            if similar_text(title, task.title):
+                return task
+        return None
+
+    async def _get_question_unlocked(self, guild_id: int, question_id: int) -> Question | None:
+        async with self._connection.execute(
+            "SELECT * FROM questions WHERE guild_id = ? AND id = ?",
+            (guild_id, question_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return _question_from_row(row) if row is not None else None
+
+    async def _find_open_question_unlocked(self, guild_id: int, prompt_norm: str) -> Question | None:
+        async with self._connection.execute(
+            """
+            SELECT * FROM questions
+            WHERE guild_id = ? AND status = 'open' AND prompt_norm = ?
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (guild_id, prompt_norm),
+        ) as cursor:
+            row = await cursor.fetchone()
+        return _question_from_row(row) if row is not None else None
+
+    async def _find_similar_question_unlocked(self, guild_id: int, prompt: str) -> Question | None:
+        async with self._connection.execute(
+            """
+            SELECT * FROM questions
+            WHERE guild_id = ? AND status = 'open'
+            ORDER BY id DESC
+            LIMIT 200
+            """,
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        for row in rows:
+            question = _question_from_row(row)
+            if similar_text(prompt, question.prompt):
+                return question
+        return None
+
     async def _get_decision_unlocked(self, guild_id: int, decision_id: int) -> Decision | None:
         async with self._connection.execute(
             "SELECT * FROM decisions WHERE guild_id = ? AND id = ?",
@@ -523,6 +684,18 @@ def _task_from_row(row: aiosqlite.Row) -> Task:
         created_at=str(row["created_at"]),
         completed_at=row["completed_at"],
         created_by_id=row["created_by_id"],
+    )
+
+
+def _question_from_row(row: aiosqlite.Row) -> Question:
+    return Question(
+        id=int(row["id"]),
+        guild_id=int(row["guild_id"]),
+        prompt=str(row["prompt"]),
+        status=str(row["status"]),
+        source=str(row["source"]),
+        created_at=str(row["created_at"]),
+        answered_at=row["answered_at"],
     )
 
 

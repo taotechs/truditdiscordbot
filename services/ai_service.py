@@ -6,9 +6,8 @@ import asyncio
 import json
 import logging
 import re
-from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from openai import (
@@ -20,7 +19,7 @@ from openai import (
 )
 
 from config import AIProvider, Settings
-from services.database import Decision, Task
+from services.database import Decision, Question, Task, normalize_text, similar_text
 from services.scanner import ScannedMessage
 
 log = logging.getLogger(__name__)
@@ -29,18 +28,25 @@ _SYSTEM_PROMPT = """You are the operations analyst for a Discord team. You write
 
 Return one JSON object and nothing else. Use this schema:
 {
-  "executive_summary": "2-4 sentences of plain text",
-  "channel_summaries": [{"channel": "channel or thread name", "summary": "one sentence"}],
-  "decisions": [{"summary": "what was decided", "context": "where or why"}],
-  "action_items": [{"title": "short imperative", "details": "what is needed", "assignee_id": "digits or null", "assignee_name": "name or null"}]
+  "executive_summary": "2-4 sentences describing what the whole server was dealing with",
+  "decisions": [{"summary": "what was decided", "context": "why, or an empty string"}],
+  "action_items": [{"title": "one short imperative", "assignee_id": "digits or null", "assignee_name": "name or null"}],
+  "completed_task_ids": [1],
+  "open_questions": [{"prompt": "the unanswered question, ending with a question mark"}],
+  "answered_question_ids": [1]
 }
 
 Rules:
-- Use only facts from the transcript, the people directory, or the pending-task list.
-- Do not invent decisions, tasks, quotes, or user ids.
-- action_items are NEW requests from the transcript. Do not copy tasks that are already pending.
+- The executive summary is one overview of the server. Do not mention message counts, who was most active, or what each channel said.
+- Use only facts from the transcript, the people directory, the pending-task list, or the open-question list.
+- Do not invent decisions, tasks, questions, quotes, or user ids.
+- action_items are NEW requests. Each title is one standalone line, not a quote and not a copy of the message. Do not repeat a task that is already pending, and do not repeat the same request in different words.
+- Leave details out of action items. The title is the whole task.
 - assignee_id must be a numeric id that appears in the prompt, or null when nobody was clearly assigned.
 - decisions are commitments the team made (decided, agreed, approved, chose), not ideas or questions.
+- completed_task_ids are pending task ids whose work a later message shows is finished. The evidence can be in any channel. Do not require the word "done". Do not complete a task that was only requested, not finished.
+- open_questions are real questions that nobody answered in this window. Do not repeat an open question, and do not include a question that was answered later in any channel.
+- answered_question_ids are open question ids that a later message answers, in any channel.
 - If a section has nothing to report, use an empty array.
 - Keep every string concise. No markdown and no code fences.
 """
@@ -48,6 +54,21 @@ Rules:
 _ACTION_HINT = re.compile(
     r"\b(todo|action item|please|can you|could you|need to|needs to|follow up)\b",
     re.IGNORECASE,
+)
+_DONE_HINT = re.compile(
+    r"\b((all|now|already|just|is|it's|its|was|were|got|have|has)\s+)?(done|finished|completed|shipped|merged|resolved|closed)\b",
+    re.IGNORECASE,
+)
+_INFO_QUESTION = re.compile(
+    r"\b(what|when|where|why|how|which|who|do we|did we|is the|are we|has anyone|anyone know)\b",
+    re.IGNORECASE,
+)
+_ANSWER_HINT = re.compile(
+    r"\b(yes|no|yeah|nope|the answer is|answered|resolved|it is|it's|we will)\b",
+    re.IGNORECASE,
+)
+_STOPWORDS = frozenset(
+    "a an the to of and for in on with from by at or is be this that it we you our your".split()
 )
 _EXPLICIT_ACTION = re.compile(r"\b(todo|action item)\b", re.IGNORECASE)
 _DECISION_HINT = re.compile(
@@ -72,11 +93,18 @@ class DecisionDraft:
 
 
 @dataclass(frozen=True)
+class QuestionDraft:
+    prompt: str
+
+
+@dataclass(frozen=True)
 class DigestDraft:
     executive_summary: str
-    channel_summaries: list[tuple[str, str]]
     decisions: list[DecisionDraft]
     action_items: list[ActionDraft]
+    open_questions: list[QuestionDraft]
+    completed_task_ids: list[int]
+    answered_question_ids: list[int]
     model: str
     used_fallback: bool
     fallback_reason: str | None = None
@@ -101,6 +129,7 @@ class AIService:
         messages: list[ScannedMessage],
         users: dict[int, str],
         pending_tasks: list[Task],
+        open_questions: list[Question],
         recent_decisions: list[Decision],
         window_label: str,
         timezone: ZoneInfo,
@@ -113,12 +142,19 @@ class AIService:
         providers = self._settings.providers
         if not providers:
             log.info("AI key is not configured. Using the rule-based digest.")
-            return build_rule_based_digest(messages, users, reason="unconfigured")
+            return build_rule_based_digest(
+                messages,
+                users,
+                reason="unconfigured",
+                pending_tasks=pending_tasks,
+                open_questions=open_questions,
+            )
 
         conversation = _conversation(
             messages=messages,
             users=users,
             pending_tasks=pending_tasks,
+            open_questions=open_questions,
             recent_decisions=recent_decisions,
             window_label=window_label,
             timezone=timezone,
@@ -146,7 +182,13 @@ class AIService:
                     self._note_failure(provider, exc, last)
             except Exception as exc:
                 self._note_failure(provider, exc, last)
-        return build_rule_based_digest(messages, users, reason="request")
+        return build_rule_based_digest(
+            messages,
+            users,
+            reason="request",
+            pending_tasks=pending_tasks,
+            open_questions=open_questions,
+        )
 
     def _note_failure(self, provider: AIProvider, exc: Exception, last: bool) -> None:
         if last:
@@ -222,9 +264,11 @@ class AIService:
 def empty_draft(summary: str, *, model: str = "not needed") -> DigestDraft:
     return DigestDraft(
         executive_summary=summary,
-        channel_summaries=[],
         decisions=[],
         action_items=[],
+        open_questions=[],
+        completed_task_ids=[],
+        answered_question_ids=[],
         model=model,
         used_fallback=False,
         fallback_reason=None,
@@ -237,19 +281,10 @@ def digest_from_model_text(raw: str, *, model: str) -> DigestDraft:
     if not summary:
         summary = "The model did not return a summary for this window."
 
-    channels: list[tuple[str, str]] = []
-    for item in _as_list(payload.get("channel_summaries"))[:15]:
-        if not isinstance(item, dict):
-            continue
-        name = _collapse(str(item.get("channel") or item.get("name") or ""), 80)
-        text = _collapse(str(item.get("summary") or ""), 300)
-        if name and text:
-            channels.append((name, text))
-
     decisions: list[DecisionDraft] = []
     for item in _as_list(payload.get("decisions")):
         draft = _decision_from_item(item)
-        if draft is not None:
+        if draft is not None and not _already_similar(draft.summary, [item.summary for item in decisions]):
             decisions.append(draft)
         if len(decisions) >= 8:
             break
@@ -257,16 +292,28 @@ def digest_from_model_text(raw: str, *, model: str) -> DigestDraft:
     actions: list[ActionDraft] = []
     for item in _as_list(payload.get("action_items")):
         draft = _action_from_item(item)
-        if draft is not None:
-            actions.append(draft)
+        if draft is None or _already_similar(draft.title, [item.title for item in actions]):
+            continue
+        actions.append(draft)
         if len(actions) >= 12:
+            break
+
+    questions: list[QuestionDraft] = []
+    for item in _as_list(payload.get("open_questions")):
+        draft = _question_from_item(item)
+        if draft is None or _already_similar(draft.prompt, [item.prompt for item in questions]):
+            continue
+        questions.append(draft)
+        if len(questions) >= 8:
             break
 
     return DigestDraft(
         executive_summary=summary,
-        channel_summaries=channels,
         decisions=decisions,
         action_items=actions,
+        open_questions=questions,
+        completed_task_ids=_id_list(payload.get("completed_task_ids")),
+        answered_question_ids=_id_list(payload.get("answered_question_ids")),
         model=model,
         used_fallback=False,
     )
@@ -277,87 +324,110 @@ def build_rule_based_digest(
     users: dict[int, str],
     *,
     reason: str,
+    pending_tasks: list[Task] | None = None,
+    open_questions: list[Question] | None = None,
 ) -> DigestDraft:
-    """Summarize counts and only promote explicit requests into tasks."""
+    """Overview from clear commitments. Requests become tasks; unanswered asks become questions."""
 
     ordered = sorted(messages, key=lambda message: message.created_at)
-    authors = Counter(message.author_name for message in ordered)
-    top = ", ".join(name for name, _count in authors.most_common(3)) or "no one"
-    locations = len({message.location for message in ordered})
-    summary = f"{len(ordered)} messages across {locations} channels. Most active: {top}."
-
-    grouped: dict[str, list[ScannedMessage]] = defaultdict(list)
-    for message in ordered:
-        grouped[message.location].append(message)
-    ranked = sorted(grouped.items(), key=lambda item: len(item[1]), reverse=True)[:12]
-    channel_summaries: list[tuple[str, str]] = []
-    for location, bucket in ranked:
-        names: list[str] = []
-        for message in bucket:
-            if message.author_name not in names:
-                names.append(message.author_name)
-        latest = bucket[-1].content
-        if len(latest) > 140:
-            latest = latest[:137] + "..."
-        channel_summaries.append(
-            (location, f"{len(bucket)} messages from {', '.join(names[:3])}. Latest: {latest}")
-        )
+    tasks = pending_tasks or []
+    questions = open_questions or []
 
     decisions: list[DecisionDraft] = []
-    seen_decisions: set[str] = set()
     for message in ordered:
         if _DECISION_HINT.search(message.content) is None:
             continue
         text = _collapse(message.content, 240)
-        key = text.casefold()
-        if not text or key in seen_decisions:
+        if len(text) < 6 or _already_similar(text, [item.summary for item in decisions]):
             continue
-        seen_decisions.add(key)
-        decisions.append(DecisionDraft(summary=text, context=f"#{message.location}"))
+        decisions.append(DecisionDraft(summary=text, context=""))
         if len(decisions) >= 5:
             break
 
-    scored: list[tuple[int, datetime, ScannedMessage]] = []
+    actions: list[ActionDraft] = []
     for message in ordered:
+        if _INFO_QUESTION.search(message.content) and "?" in message.content:
+            continue
         explicit = _EXPLICIT_ACTION.search(message.content) is not None
         hinted = _ACTION_HINT.search(message.content) is not None
         if not explicit and not (hinted and message.mention_ids):
             continue
-        score = (2 if message.mention_ids else 0) + (2 if explicit else 0)
-        scored.append((score, message.created_at, message))
-    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-
-    actions: list[ActionDraft] = []
-    seen_titles: set[str] = set()
-    for _score, _when, message in scored:
         title = _task_title(message.content)
-        key = title.casefold()
-        if len(title) < 3 or key in seen_titles:
+        if len(title) < 3 or _already_similar(title, [item.title for item in actions]):
             continue
-        seen_titles.add(key)
+        if _already_similar(title, [task.title for task in tasks]):
+            continue
         assignee_id = message.mention_ids[0] if message.mention_ids else None
         assignee_name = users.get(assignee_id) if assignee_id is not None else None
-        snippet = message.content if len(message.content) <= 180 else message.content[:177] + "..."
         actions.append(
-            ActionDraft(
-                title=title,
-                details=f"In #{message.location}: {snippet}",
-                assignee_id=assignee_id,
-                assignee_name=assignee_name,
-            )
+            ActionDraft(title=title, details="", assignee_id=assignee_id, assignee_name=assignee_name)
         )
         if len(actions) >= 5:
             break
 
+    new_questions: list[QuestionDraft] = []
+    for message in ordered:
+        prompt = _question_sentence(message.content)
+        if prompt is None or _already_similar(prompt, [item.prompt for item in new_questions]):
+            continue
+        if _already_similar(prompt, [item.prompt for item in questions]):
+            continue
+        if _answered_by_later_message(prompt, message.created_at, ordered):
+            continue
+        new_questions.append(QuestionDraft(prompt=prompt))
+        if len(new_questions) >= 5:
+            break
+
+    summary = _overview(decisions, actions, new_questions, questions)
     return DigestDraft(
         executive_summary=summary,
-        channel_summaries=channel_summaries,
         decisions=decisions,
         action_items=actions,
+        open_questions=new_questions,
+        completed_task_ids=infer_completed_task_ids(ordered, tasks),
+        answered_question_ids=infer_answered_question_ids(ordered, questions),
         model="rule-based",
         used_fallback=True,
         fallback_reason=reason,
     )
+
+
+def infer_completed_task_ids(messages: list[ScannedMessage], tasks: list[Task]) -> list[int]:
+    """Close a pending task when any later message, in any channel, shows the work is finished."""
+
+    found: list[int] = []
+    for task in tasks:
+        if task.status != "pending" or task.id in found:
+            continue
+        title_norm = normalize_text(task.title)
+        title_tokens = _content_tokens(task.title)
+        for message in messages:
+            if _ACTION_HINT.search(message.content) or _DONE_HINT.search(message.content) is None:
+                continue
+            body = normalize_text(message.content)
+            if len(title_norm) >= 12 and title_norm in body:
+                found.append(task.id)
+                break
+            if re.search(rf"#\s*{task.id}\b", message.content) and title_tokens:
+                found.append(task.id)
+                break
+            if len(title_tokens) >= 2 and _overlap(title_tokens, body.split()) >= 0.6:
+                found.append(task.id)
+                break
+    return found
+
+
+def infer_answered_question_ids(messages: list[ScannedMessage], questions: list[Question]) -> list[int]:
+    """Close an open question when a later message in any channel answers it."""
+
+    found: list[int] = []
+    ordered = sorted(messages, key=lambda message: message.created_at)
+    for question in questions:
+        if question.status != "open" or question.id in found:
+            continue
+        if _answered_by_later_message(question.prompt, _parse_stamp(question.created_at), ordered):
+            found.append(question.id)
+    return found
 
 
 def parse_snowflake(value: object) -> int | None:
@@ -384,6 +454,7 @@ def _conversation(
     messages: list[ScannedMessage],
     users: dict[int, str],
     pending_tasks: list[Task],
+    open_questions: list[Question],
     recent_decisions: list[Decision],
     window_label: str,
     timezone: ZoneInfo,
@@ -405,8 +476,11 @@ Transcript truncated: {truncation}
 People:
 {_format_people(users)}
 
-Pending tasks (already tracked — do not repeat them):
+Pending tasks (already tracked — do not repeat them; put a finished one in completed_task_ids):
 {_format_pending(pending_tasks)}
+
+Open questions (already tracked — do not repeat them; put an answered one in answered_question_ids):
+{_format_questions(open_questions)}
 
 Recent decisions (do not repeat them):
 {_format_decisions(recent_decisions)}
@@ -481,6 +555,16 @@ def _format_pending(tasks: list[Task]) -> str:
     return "\n".join(lines)
 
 
+def _format_questions(questions: list[Question]) -> str:
+    if not questions:
+        return "None"
+    lines = [f"- #{question.id} {question.prompt}" for question in questions[:20]]
+    extra = len(questions) - len(lines)
+    if extra > 0:
+        lines.append(f"- {extra} more open questions not shown")
+    return "\n".join(lines)
+
+
 def _format_decisions(decisions: list[Decision]) -> str:
     if not decisions:
         return "None"
@@ -536,8 +620,8 @@ def _action_from_item(item: object) -> ActionDraft | None:
         assignee_id = None
         assignee_name = None
     elif isinstance(item, dict):
-        title = _collapse(str(item.get("title") or item.get("task") or ""), 200)
-        details = _collapse(str(item.get("details") or item.get("context") or ""), 500)
+        title = _collapse(str(item.get("title") or item.get("task") or ""), 160)
+        details = ""
         assignee_id = parse_snowflake(item.get("assignee_id"))
         raw_name = item.get("assignee_name")
         if raw_name in (None, ""):
@@ -557,6 +641,123 @@ def _action_from_item(item: object) -> ActionDraft | None:
         assignee_id=assignee_id,
         assignee_name=assignee_name,
     )
+
+
+def _question_from_item(item: object) -> QuestionDraft | None:
+    if isinstance(item, str):
+        prompt = item
+    elif isinstance(item, dict):
+        prompt = str(item.get("prompt") or item.get("question") or "")
+    else:
+        return None
+    return _as_question(prompt)
+
+
+def _as_question(text: str) -> QuestionDraft | None:
+    prompt = _question_sentence(text) or ""
+    if "?" not in prompt:
+        collapsed = _collapse(text, 180)
+        if collapsed and not collapsed.endswith("?"):
+            collapsed = f"{collapsed}?"
+        prompt = collapsed
+    if len(prompt) < 8 or "?" not in prompt:
+        return None
+    return QuestionDraft(prompt=prompt)
+
+
+def _question_sentence(content: str) -> str | None:
+    if "?" not in content or _INFO_QUESTION.search(content) is None:
+        return None
+    match = re.search(r"([^?]{8,180}\?)", content)
+    if match is None:
+        return None
+    prompt = _collapse(re.sub(r"<@!?\d+>", "", match.group(1)), 180)
+    if len(prompt) < 8:
+        return None
+    return prompt
+
+
+def _answered_by_later_message(prompt: str, asked_at: datetime, messages: list[ScannedMessage]) -> bool:
+    tokens = _content_tokens(prompt)
+    if len(tokens) < 2:
+        return False
+    for message in messages:
+        if message.created_at <= asked_at or "?" in message.content:
+            continue
+        if _ANSWER_HINT.search(message.content) is None and _DONE_HINT.search(message.content) is None:
+            continue
+        if _overlap(tokens, normalize_text(message.content).split()) >= 0.5:
+            return True
+    return False
+
+
+def _overview(
+    decisions: list[DecisionDraft],
+    actions: list[ActionDraft],
+    new_questions: list[QuestionDraft],
+    open_questions: list[Question],
+) -> str:
+    parts: list[str] = []
+    if decisions:
+        parts.append(decisions[0].summary.rstrip("."))
+    if actions:
+        titles = "; ".join(action.title.rstrip(".") for action in actions[:3])
+        parts.append(f"Open work includes {titles}")
+    still_open = [question.prompt for question in new_questions]
+    still_open.extend(question.prompt for question in open_questions[:2])
+    if still_open:
+        parts.append(f"Still unanswered: {still_open[0].rstrip('.')}")
+    if not parts:
+        return "Nothing in this window needs a decision, a task, or a follow-up."
+    return ". ".join(parts) + "."
+
+
+def _already_similar(text: str, existing: list[str]) -> bool:
+    return any(similar_text(text, item) or normalize_text(text) == normalize_text(item) for item in existing if item)
+
+
+def _id_list(value: object) -> list[int]:
+    found: list[int] = []
+    for item in _as_list(value):
+        number = _positive_int(item)
+        if number is not None and number not in found:
+            found.append(number)
+        if len(found) >= 20:
+            break
+    return found
+
+
+def _positive_int(value: object) -> int | None:
+    if isinstance(value, bool) or isinstance(value, float) or value is None:
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
+        return number if number > 0 else None
+    return None
+
+
+def _content_tokens(text: str) -> list[str]:
+    return [token for token in normalize_text(text).split() if token not in _STOPWORDS and len(token) > 2]
+
+
+def _overlap(needles: list[str], haystack: list[str]) -> float:
+    if not needles:
+        return 0.0
+    found = sum(1 for token in needles if token in haystack)
+    return found / len(needles)
+
+
+def _parse_stamp(value: str) -> datetime:
+    text = value.replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 def _task_title(content: str) -> str:

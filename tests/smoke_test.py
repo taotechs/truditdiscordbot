@@ -16,12 +16,18 @@ sys.path.insert(0, str(ROOT))
 
 from cogs.digest import due_slot  # noqa: E402
 from config import ConfigError, load_settings  # noqa: E402
-from services.ai_service import build_rule_based_digest, digest_from_model_text, parse_snowflake  # noqa: E402
-from services.database import Database, normalize_text, similar_text, utc_iso  # noqa: E402
+from services.ai_service import (  # noqa: E402
+    build_rule_based_digest,
+    digest_from_model_text,
+    parse_snowflake,
+)
+from services.database import Database, Task, normalize_text, similar_text, utc_iso  # noqa: E402
 from services.scanner import ScannedMessage  # noqa: E402
 from utils.formatting import (  # noqa: E402
     MESSAGE_LIMIT,
+    DigestView,
     paginate,
+    render_digest,
     sanitize_mentions,
     select_tasks_for_digest,
 )
@@ -107,12 +113,20 @@ def test_parser_and_fallback() -> None:
     {"executive_summary":"The team will ship Friday.",
      "channel_summaries":[{"channel":"general","summary":"Release timing was discussed.",}],
      "decisions":[{"summary":"Ship on Friday","context":"general"}],
-     "action_items":[{"title":"Write the notes","details":"Include migrations","assignee_id":"100000000000000002","assignee_name":"Ada"},]}
+     "action_items":[{"title":"Write the notes","details":"Include migrations","assignee_id":"100000000000000002","assignee_name":"Ada"},],
+     "completed_task_ids":[4],
+     "open_questions":[{"prompt":"When is the launch?"}],
+     "answered_question_ids":[2]}
     ```"""
     draft = digest_from_model_text(raw, model="openrouter/free")
     assert draft.action_items[0].assignee_id == 100000000000000002
+    assert draft.action_items[0].details == ""
     assert draft.decisions[0].summary == "Ship on Friday"
+    assert draft.completed_task_ids == [4]
+    assert draft.open_questions[0].prompt == "When is the launch?"
+    assert draft.answered_question_ids == [2]
     assert not draft.used_fallback
+    assert not hasattr(draft, "channel_summaries")
 
     floated = '{"executive_summary":"Ok.","action_items":[{"title":"Write notes","assignee_id":100000000000000002.0}]}'
     parsed = digest_from_model_text(floated, model="test")
@@ -139,12 +153,70 @@ def test_parser_and_fallback() -> None:
             mention_ids=(),
         ),
     ]
-    fallback = build_rule_based_digest(messages, {ada: "Ada"}, reason="request")
+    pending = Task(
+        id=7,
+        guild_id=1,
+        title="Review the launch checklist",
+        details=None,
+        assignee_id=ada,
+        assignee_name="Ada",
+        status="pending",
+        source="digest",
+        created_at="2026-11-24T08:00:00+00:00",
+        completed_at=None,
+        created_by_id=None,
+    )
+    messages.append(
+        ScannedMessage(
+            location="release",
+            author_id=ada,
+            author_name="Ada",
+            content="The launch checklist review is done.",
+            created_at=datetime(2026, 11, 25, 9, 0, tzinfo=timezone.utc),
+            mention_ids=(),
+        )
+    )
+    messages.append(
+        ScannedMessage(
+            location="general",
+            author_id=100000000000000001,
+            author_name="Ben",
+            content="When is the launch?",
+            created_at=datetime(2026, 11, 25, 9, 5, tzinfo=timezone.utc),
+            mention_ids=(),
+        )
+    )
+    fallback = build_rule_based_digest(messages, {ada: "Ada"}, reason="request", pending_tasks=[pending])
     assert fallback.used_fallback
     assert fallback.action_items
     assert fallback.action_items[0].assignee_id == ada
+    assert fallback.action_items[0].details == ""
     assert fallback.decisions
-    assert "messages across" in fallback.executive_summary
+    assert "messages across" not in fallback.executive_summary
+    assert "Most active" not in fallback.executive_summary
+    assert 7 in fallback.completed_task_ids
+    assert fallback.open_questions
+    rendered = render_digest(
+        DigestView(
+            heading_date="Wednesday, 25 November 2026",
+            timezone_name="Africa/Lagos",
+            lookback_label="Last 24 hours",
+            window_label="Tue 25 Nov 08:00 – Wed 26 Nov 08:00",
+            executive_summary=fallback.executive_summary,
+            decisions=["Ship on Friday"],
+            task_groups=[],
+            hidden_task_count=0,
+            hidden_mentions=[],
+            questions=["**#1** When is the launch?"],
+            resolved_questions=[],
+            completed=[],
+            notes=[],
+        )
+    )
+    assert "Channel notes" not in rendered
+    assert "Key decisions" in rendered
+    assert "Open questions" in rendered
+    assert "messages" not in rendered.split("## Executive summary")[0]
 
 
 def test_text_matching() -> None:
@@ -236,6 +308,20 @@ async def test_database() -> None:
             summary_preview="Manual.",
             trigger="manual",
         )
+        question, created = await database.create_question(
+            guild_id=guild_id,
+            prompt="When is the launch?",
+        )
+        assert created
+        duplicate_question, created = await database.create_question(
+            guild_id=guild_id,
+            prompt="when is the launch?",
+        )
+        assert not created
+        assert duplicate_question.id == question.id
+        answered = await database.answer_question(guild_id, question.id)
+        assert answered is not None and answered.status == "answered"
+        assert await database.list_questions(guild_id, status="open") == []
         await database.close()
 
 

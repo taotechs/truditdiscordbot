@@ -12,12 +12,19 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from services.ai_service import ActionDraft, empty_draft
+from services.ai_service import (
+    ActionDraft,
+    empty_draft,
+    infer_answered_question_ids,
+    infer_completed_task_ids,
+)
 from services.database import utc_iso
+from services.database import Task, normalize_text, similar_text
 from utils.formatting import (
     DigestView,
     completed_lines,
     format_heading_date,
+    format_open_since,
     format_window,
     paginate,
     render_digest,
@@ -204,6 +211,7 @@ class DigestCog(commands.Cog):
             until=window_end.astimezone(timezone.utc),
         )
         pending = await self.bot.db.list_tasks(guild.id, status="pending", limit=500, oldest_first=True)
+        open_questions = await self.bot.db.list_questions(guild.id, status="open", limit=100)
         recent_decisions = await self.bot.db.list_decisions_since(
             guild.id,
             utc_iso(datetime.now(timezone.utc) - timedelta(days=14)),
@@ -232,6 +240,7 @@ class DigestCog(commands.Cog):
                 messages=scan.messages,
                 users=people,
                 pending_tasks=pending,
+                open_questions=open_questions,
                 recent_decisions=recent_decisions,
                 window_label=format_window(window_start, window_end, settings.timezone),
                 timezone=settings.timezone,
@@ -240,15 +249,39 @@ class DigestCog(commands.Cog):
                 truncated=scan.truncated,
             )
 
+        pending_by_id = {task.id: task for task in pending}
+        done_ids: list[int] = []
+        for task_id in [*draft.completed_task_ids, *infer_completed_task_ids(scan.messages, pending)]:
+            if task_id in pending_by_id and task_id not in done_ids:
+                done_ids.append(task_id)
+        for task_id in done_ids:
+            await self.bot.db.complete_task(guild.id, task_id)
+        closed_titles = [pending_by_id[task_id].title for task_id in done_ids]
+
+        question_by_id = {question.id: question for question in open_questions}
+        answered_ids: list[int] = []
+        for question_id in [
+            *draft.answered_question_ids,
+            *infer_answered_question_ids(scan.messages, open_questions),
+        ]:
+            if question_id in question_by_id and question_id not in answered_ids:
+                answered_ids.append(question_id)
+        for question_id in answered_ids:
+            await self.bot.db.answer_question(guild.id, question_id)
+
         new_ids: set[int] = set()
         created_now = []
         for item in draft.action_items:
+            if any(_same_work(item.title, title) for title in closed_titles):
+                continue
+            if infer_completed_task_ids(scan.messages, [_probe_task(guild.id, item.title)]):
+                continue
             assignee_id, assignee_name = _resolve_assignee(item, people)
             try:
                 task, created = await self.bot.db.create_task(
                     guild_id=guild.id,
                     title=item.title,
-                    details=item.details or None,
+                    details=None,
                     assignee_id=assignee_id,
                     assignee_name=assignee_name,
                     source="digest",
@@ -272,6 +305,12 @@ class DigestCog(commands.Cog):
                     source="digest",
                     created_by_id=None,
                 )
+            except ValueError:
+                continue
+
+        for item in draft.open_questions:
+            try:
+                await self.bot.db.create_question(guild_id=guild.id, prompt=item.prompt)
             except ValueError:
                 continue
 
@@ -318,9 +357,18 @@ class DigestCog(commands.Cog):
             )
         elif draft.fallback_reason == "request":
             notes.append(
-                "The language model was unavailable, so this digest used keyword rules. "
-                "New tasks were only created from explicit requests."
+                "Gemini and the backup model did not return a usable digest, so this one used keyword rules."
             )
+
+        still_open = await self.bot.db.list_questions(guild.id, status="open", limit=12)
+        question_lines = [
+            f"**#{question.id}** {question.prompt} (since {format_open_since(question.created_at, settings.timezone, datetime.now(settings.timezone).date())})"
+            for question in still_open
+        ]
+        resolved = [
+            f"**#{question.id}** {question.prompt}"
+            for question in await self.bot.db.list_answered_since(guild.id, utc_iso(window_start), limit=5)
+        ]
 
         model_label = "rule-based fallback" if draft.used_fallback else draft.model
         view = DigestView(
@@ -328,16 +376,13 @@ class DigestCog(commands.Cog):
             timezone_name=settings.timezone_name,
             lookback_label=f"Last {hours} hours",
             window_label=format_window(window_start, window_end, settings.timezone),
-            message_count=len(scan.messages),
-            channel_count=scan.channels_scanned,
-            thread_count=scan.threads_scanned,
-            model_label=model_label,
             executive_summary=draft.executive_summary,
-            channel_summaries=draft.channel_summaries[:12],
             decisions=decision_lines,
             task_groups=task_groups(chosen, new_ids, settings.timezone),
             hidden_task_count=max(0, total_pending - len(chosen)),
             hidden_mentions=hidden_mentions,
+            questions=question_lines,
+            resolved_questions=resolved,
             completed=completed,
             notes=notes,
         )
@@ -464,6 +509,26 @@ class _DigestResult:
         self.window_start = window_start
         self.window_end = window_end
         self.lookback_hours = lookback_hours
+
+
+def _probe_task(guild_id: int, title: str) -> Task:
+    return Task(
+        id=0,
+        guild_id=guild_id,
+        title=title,
+        details=None,
+        assignee_id=None,
+        assignee_name=None,
+        status="pending",
+        source="digest",
+        created_at="1970-01-01T00:00:00+00:00",
+        completed_at=None,
+        created_by_id=None,
+    )
+
+
+def _same_work(left: str, right: str) -> bool:
+    return normalize_text(left) == normalize_text(right) or similar_text(left, right)
 
 
 def _resolve_assignee(item: ActionDraft, people: dict[int, str]) -> tuple[int | None, str | None]:

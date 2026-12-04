@@ -4,10 +4,10 @@ A Discord bot that reads the last 24 hours of server chat, writes a morning dige
 
 The digest has four parts:
 
-- an executive summary of what the team talked about
+- an executive summary of what the server was dealing with
 - key decisions made in that window
 - action items grouped by the person responsible, with Discord mentions
-- every task that is still open, including ones carried over from earlier days
+- open questions that nobody has answered yet
 
 If the language model is down or no API key is set, the bot still posts a digest from message counts and explicit requests such as “please” plus a mention, or “todo”. Pending tasks are never dropped because the model failed.
 
@@ -172,5 +172,5 @@ Confirm `DIGEST_CHANNEL_ID` is a text channel in a server the bot has joined, an
 **Tasks disappeared after a Railway deploy.**  
 The database path was on the container disk. Mount a volume and set `DATABASE_PATH` to a file on that volume.
 
-**The model section says keyword rules.**  
-`AI_API_KEY` is missing, the provider returned an error, or the free model did not return JSON. The log line names the exception type. Pending tasks already in SQLite are still listed.
+**The digest says it used keyword rules.**  
+Gemini and the backup model both failed to return a usable digest, or no AI key is set. Discord itself is still connected. The bot log names the exception. Pending tasks and open questions already in SQLite are still listed. Each digest reads the last day of messages from Discord; it does not keep a copy of the chat. SQLite stores tasks, decisions, open questions, and a short log of each digest.
