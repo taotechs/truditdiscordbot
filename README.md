@@ -1,6 +1,6 @@
 # Morning Digest Bot
 
-Current version: **1.1.0** (`version.py`). Released versions are git tags named `v1.0.0`, `v1.1.0`, and so on. See `CHANGELOG.md`.
+Current version: **1.1.1** (`version.py`). Released versions are git tags named `v1.0.0`, `v1.1.0`, and so on. See `CHANGELOG.md`.
 
 A Discord bot that reads the last 24 hours of server chat, writes a morning digest, and keeps a SQLite task list so unfinished work shows up again the next day.
 
@@ -118,7 +118,7 @@ Keep a single running copy. Two processes would both try to post and would lock 
 | `AI_TIMEOUT_SECONDS` | `60` | Model request timeout |
 | `AI_FALLBACK_API_KEY` | empty | Second provider, used after the first one fails |
 | `AI_FALLBACK_BASE_URL` | OpenRouter | OpenAI-compatible base URL for the second provider |
-| `AI_FALLBACK_MODEL` | `openrouter/free` | Model id for the second provider |
+| `AI_FALLBACK_MODEL` | Nemotron free | Model id for the second provider |
 | `DATABASE_PATH` | `data/digest.db` | SQLite file |
 | `MAX_MESSAGES` | `500` | Newest messages kept per digest |
 | `MAX_MESSAGES_PER_CHANNEL` | `100` | Newest messages read from one channel or thread |
