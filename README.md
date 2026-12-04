@@ -1,5 +1,7 @@
 # Morning Digest Bot
 
+Current version: **1.1.0** (`version.py`). Released versions are git tags named `v1.0.0`, `v1.1.0`, and so on. See `CHANGELOG.md`.
+
 A Discord bot that reads the last 24 hours of server chat, writes a morning digest, and keeps a SQLite task list so unfinished work shows up again the next day.
 
 The digest has three parts:

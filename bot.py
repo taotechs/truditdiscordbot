@@ -16,6 +16,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from config import ConfigError, Settings, configure_logging, load_settings
+from version import __version__
 from services.ai_service import AIService
 from services.database import Database
 from services.scanner import ChannelScanner
@@ -124,6 +125,7 @@ async def run(settings: Settings) -> None:
             log.info("AI provider %s model %s via %s", provider.name, provider.model, provider.base_url)
     else:
         log.info("AI is off. Digests use the rule-based fallback.")
+    log.info("Morning Digest Bot %s", __version__)
     log.info("Database path %s", settings.database_path)
     bot = DigestBot(settings)
     async with bot:

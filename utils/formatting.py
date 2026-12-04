@@ -9,6 +9,8 @@ from datetime import date, datetime, timezone
 from typing import Protocol, TypeVar
 from zoneinfo import ZoneInfo
 
+from version import __version__
+
 MESSAGE_LIMIT = 1950
 
 _USER_MENTION = re.compile(r"<@!?(\d+)>")
@@ -170,7 +172,7 @@ def render_digest(view: DigestView) -> str:
         sections.append("\n".join(f"- {note}" for note in view.notes))
     sections.append(
         "Pending tasks and open questions stay listed until a later message shows they are finished. "
-        "/done still closes a task immediately."
+        f"/done still closes a task immediately. · v{__version__}"
     )
     return "\n\n".join(sections).strip()
 
