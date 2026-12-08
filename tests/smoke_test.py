@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from cogs.digest import due_slot  # noqa: E402
+from cogs.jobs import due_weekly  # noqa: E402
 from config import ConfigError, load_settings  # noqa: E402
 from services.ai_service import (  # noqa: E402
     build_rule_based_digest,
@@ -31,6 +32,7 @@ from utils.formatting import (  # noqa: E402
     DigestView,
     paginate,
     render_digest,
+    render_job_roundup,
     sanitize_mentions,
     select_tasks_for_digest,
 )
@@ -66,6 +68,20 @@ def test_schedule() -> None:
     after_midnight = datetime(2026, 11, 25, 1, 0, tzinfo=tz)
     assert due_slot(after_midnight, 23, 0, 3) == late_evening
     assert due_slot(datetime(2026, 11, 25, 8, 3, tzinfo=tz), 8, 0, 0) is None
+    monday = datetime(2026, 11, 23, 8, 0, tzinfo=tz)
+    assert due_weekly(datetime(2026, 11, 23, 8, 30, tzinfo=tz), 0, 8, 0, 18) == monday
+    assert due_weekly(datetime(2026, 11, 23, 7, 0, tzinfo=tz), 0, 8, 0, 18) is None
+    assert due_weekly(datetime(2026, 11, 24, 1, 0, tzinfo=tz), 0, 8, 0, 18) == monday
+    assert due_weekly(datetime(2026, 11, 24, 9, 0, tzinfo=tz), 0, 8, 0, 18) is None
+    listed = render_job_roundup(
+        heading_range="16 Nov – 23 Nov 2026",
+        timezone_name="Africa/Lagos",
+        posts=[("Ada", "Backend role at Example", "https://discord.com/channels/1/2/3")],
+        omitted=0,
+    )
+    assert "Backend role at Example" in listed
+    assert "Jobs this week" in listed
+    assert "1 verified post" in listed
 
 
 def test_pages_and_mentions() -> None:
@@ -433,8 +449,9 @@ async def test_command_registration() -> None:
             bot = DigestBot(settings)
             await bot.load_extension("cogs.digest")
             await bot.load_extension("cogs.tasks")
+            await bot.load_extension("cogs.jobs")
             names = sorted(command.name for command in bot.tree.get_commands())
-            assert names == ["decision", "digest", "done", "task", "tasks"], names
+            assert names == ["decision", "digest", "done", "jobs", "task", "tasks"], names
             await bot.close()
     finally:
         os.environ.clear()

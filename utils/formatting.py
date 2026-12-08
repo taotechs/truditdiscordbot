@@ -177,6 +177,39 @@ def render_digest(view: DigestView) -> str:
     return "\n\n".join(sections).strip()
 
 
+def render_job_roundup(
+    *,
+    heading_range: str,
+    timezone_name: str,
+    posts: list[tuple[str, str, str]],
+    omitted: int,
+) -> str:
+    """posts are (author, excerpt, message url)."""
+
+    if posts:
+        lines = [
+            f"{index}. **{author}** — {excerpt} ([open]({url}))"
+            for index, (author, excerpt, url) in enumerate(posts, start=1)
+        ]
+        body = "\n".join(lines)
+    else:
+        body = "No verified job posts in this week."
+    noun = "post" if len(posts) == 1 else "posts"
+    sections = [
+        "\n".join(
+            (
+                "# Jobs this week",
+                f"**{heading_range} · {timezone_name}**",
+                f"{len(posts)} verified {noun}",
+            )
+        ),
+        body,
+    ]
+    if omitted:
+        sections.append(f"{omitted} older posts in this week were left off so the list stays readable.")
+    return "\n\n".join(sections)
+
+
 def render_task_list(lines: list[str], *, heading: str, empty: str) -> str:
     if not lines:
         return f"**{heading}**\n{empty}"

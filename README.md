@@ -1,6 +1,6 @@
 # Morning Digest Bot
 
-Current version: **1.1.1** (`version.py`). Released versions are git tags named `v1.0.0`, `v1.1.0`, and so on. See `CHANGELOG.md`.
+Current version: **1.2.0** (`version.py`). Released versions are git tags named `v1.0.0`, `v1.1.0`, and so on. See `CHANGELOG.md`.
 
 A Discord bot that reads the last 24 hours of server chat, writes a morning digest, and keeps a SQLite task list so unfinished work shows up again the next day.
 
@@ -24,6 +24,7 @@ services/scanner.py     Text channels and active threads
 services/ai_service.py  OpenRouter (or any OpenAI-compatible API) plus fallback
 cogs/digest.py          Daily schedule and /digest
 cogs/tasks.py           /task, /tasks, /done, /decision
+cogs/jobs.py            Queue cleanup and the weekly verified job list
 utils/formatting.py     Markdown rendering and 1,950-character pages
 ```
 
@@ -36,8 +37,18 @@ utils/formatting.py     Markdown rendering and 1,950-character pages
 | `/tasks` | List pending, completed, or all tasks. Does not ping anyone. |
 | `/done` | Mark a task complete. Suggests open tasks as you type. |
 | `/decision` | Record a decision so later digests do not treat it as new. |
+| `/jobs` | Post the last 7 days of verified job posts. Does nothing until the job channels are set. |
 
 `/done` can be used by the assignee, the person who created the task, a member with Manage Messages, or anyone when the task has no assignee.
+
+## Job queue
+
+Leave `JOB_QUEUE_CHANNEL_ID` and `JOB_VERIFIED_CHANNEL_ID` empty to keep this off. When they are set:
+
+- Every 10 minutes the bot deletes messages in the queue channel that are older than `JOB_QUEUE_MAX_AGE_HOURS` (24 by default). Pinned messages are kept, so a rules post can stay. The bot needs Manage Messages and Read Message History there.
+- On Monday at 08:00 in `TIMEZONE`, it posts a numbered list of human messages from the verified channel for the previous 7 days. Set `JOB_ROUNDUP_CHANNEL_ID` to send that list somewhere else. `/jobs` posts the same kind of list immediately.
+
+The queue and the verified channel can be in a different server from the morning digest, as long as this bot is a member of that server.
 
 The automatic post goes to `DIGEST_CHANNEL_ID` once per local morning. `/digest` works in any server the bot has joined and stores tasks for that server only. Running it twice in 90 seconds is ignored so a double-click does not call the model twice.
 

@@ -50,6 +50,7 @@ class DigestBot(commands.Bot):
         await self.db.connect()
         await self.load_extension("cogs.digest")
         await self.load_extension("cogs.tasks")
+        await self.load_extension("cogs.jobs")
         try:
             synced = await self._sync_commands()
         except discord.HTTPException:

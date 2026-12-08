@@ -69,6 +69,14 @@ class Settings:
     max_transcript_chars: int
     log_level: str
     startup_warnings: tuple[str, ...]
+    job_queue_channel_id: int | None
+    job_queue_max_age_hours: int
+    job_verified_channel_id: int | None
+    job_roundup_channel_id: int | None
+    job_roundup_weekday: int
+    job_roundup_hour: int
+    job_roundup_minute: int
+    job_roundup_catchup_hours: int
 
 
 def configure_logging(level_name: str) -> None:
@@ -169,6 +177,34 @@ def load_settings() -> Settings:
     if not database_path.is_absolute():
         database_path = ROOT / database_path
 
+    job_queue_channel_id = _snowflake(
+        problems,
+        "JOB_QUEUE_CHANNEL_ID",
+        os.getenv("JOB_QUEUE_CHANNEL_ID", ""),
+        required=False,
+    )
+    job_verified_channel_id = _snowflake(
+        problems,
+        "JOB_VERIFIED_CHANNEL_ID",
+        os.getenv("JOB_VERIFIED_CHANNEL_ID", ""),
+        required=False,
+    )
+    job_roundup_channel_id = _snowflake(
+        problems,
+        "JOB_ROUNDUP_CHANNEL_ID",
+        os.getenv("JOB_ROUNDUP_CHANNEL_ID", ""),
+        required=False,
+    )
+    if (
+        job_queue_channel_id is not None
+        and channel_id is not None
+        and job_queue_channel_id == channel_id
+    ):
+        warnings.append(
+            "JOB_QUEUE_CHANNEL_ID is the same as DIGEST_CHANNEL_ID. "
+            "Messages in the morning digest channel older than the queue age will be deleted."
+        )
+
     digest_hour = integer("DIGEST_HOUR", 8, 0, 23)
     digest_minute = integer("DIGEST_MINUTE", 0, 0, 59)
     catchup_hours = integer("DIGEST_CATCHUP_HOURS", 3, 0, 23)
@@ -177,6 +213,11 @@ def load_settings() -> Settings:
     max_messages = integer("MAX_MESSAGES", 500, 50, 5000)
     max_per_channel = integer("MAX_MESSAGES_PER_CHANNEL", 100, 10, 500)
     max_transcript = integer("MAX_TRANSCRIPT_CHARS", 14000, 2000, 60000)
+    job_queue_max_age_hours = integer("JOB_QUEUE_MAX_AGE_HOURS", 24, 1, 168)
+    job_roundup_weekday = integer("JOB_ROUNDUP_WEEKDAY", 0, 0, 6)
+    job_roundup_hour = integer("JOB_ROUNDUP_HOUR", 8, 0, 23)
+    job_roundup_minute = integer("JOB_ROUNDUP_MINUTE", 0, 0, 59)
+    job_roundup_catchup_hours = integer("JOB_ROUNDUP_CATCHUP_HOURS", 18, 0, 48)
 
     if problems:
         raise ConfigError(problems)
@@ -207,6 +248,14 @@ def load_settings() -> Settings:
         max_transcript_chars=max_transcript,
         log_level=log_level,
         startup_warnings=tuple(warnings),
+        job_queue_channel_id=job_queue_channel_id,
+        job_queue_max_age_hours=job_queue_max_age_hours,
+        job_verified_channel_id=job_verified_channel_id,
+        job_roundup_channel_id=job_roundup_channel_id,
+        job_roundup_weekday=job_roundup_weekday,
+        job_roundup_hour=job_roundup_hour,
+        job_roundup_minute=job_roundup_minute,
+        job_roundup_catchup_hours=job_roundup_catchup_hours,
     )
 
 

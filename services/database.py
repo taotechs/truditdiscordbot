@@ -87,6 +87,20 @@ _SCHEMA = (
     ON digest_logs (guild_id, local_date)
     WHERE trigger = 'scheduled'
     """,
+    """
+    CREATE TABLE IF NOT EXISTS job_roundups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        week_start TEXT NOT NULL,
+        posted_at TEXT NOT NULL,
+        job_count INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_job_roundup_once
+    ON job_roundups (guild_id, week_start)
+    """,
 )
 
 
@@ -545,6 +559,37 @@ class Database:
             ) as cursor:
                 rows = await cursor.fetchall()
         return [_question_from_row(row) for row in rows]
+
+    async def has_job_roundup(self, guild_id: int, week_start: str) -> bool:
+        async with self._held_lock():
+            async with self._connection.execute(
+                """
+                SELECT 1 FROM job_roundups
+                WHERE guild_id = ? AND week_start = ?
+                LIMIT 1
+                """,
+                (guild_id, week_start),
+            ) as cursor:
+                row = await cursor.fetchone()
+        return row is not None
+
+    async def log_job_roundup(
+        self,
+        *,
+        guild_id: int,
+        channel_id: int,
+        week_start: str,
+        job_count: int,
+    ) -> None:
+        async with self._held_lock():
+            await self._connection.execute(
+                """
+                INSERT INTO job_roundups (guild_id, channel_id, week_start, posted_at, job_count)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (guild_id, channel_id, week_start, utc_iso(), job_count),
+            )
+            await self._connection.commit()
 
     async def has_scheduled_digest(self, guild_id: int, local_date: str) -> bool:
         async with self._held_lock():

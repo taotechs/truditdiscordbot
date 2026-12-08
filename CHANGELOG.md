@@ -8,6 +8,11 @@ This bot uses [semantic versioning](https://semver.org/):
 
 The number lives in `version.py`. Update that file and add a section here in the same change. When the change is pushed, tag that commit `vX.Y.Z`.
 
+## 1.2.0
+
+- Messages in the job queue channel are deleted once they are older than 24 hours. Pinned messages stay.
+- A weekly list of verified job posts is posted on Monday at 08:00. `/jobs` posts the last seven days immediately.
+
 ## 1.1.1
 
 - A model outage no longer leaves the summary as one raw question.
